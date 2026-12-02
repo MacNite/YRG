@@ -663,8 +663,16 @@ local function GetScale(db)
 end
 
 -- Forward declarations
+local InstallCombatResnap
 local SyncLayout, PlaceSections, ApplyStyle, FitStyle, RefreshEmphasis, SetStyleShown, HandBack, HandBackWhenPossible, SetMoverActive, UpdateMoverBox
 local ApplyClassButtonFrames, ScanFlyoutCandidates, RewrapModifiedActionButtons, FLYOUT_SHOW_SNIP, FLYOUT_HIDE_SNIP, FLYOUT_CHILD_SHOW_SNIP
+
+-- Opt-in combat diagnostics (/yrg ccbdebug). Prints only when enabled.
+local function DebugLog(fmt, ...)
+    if not S.debugCombat then return end
+    local ok, msg = pcall(string.format, fmt, ...)
+    print("|cff66ccffYRG CCB|r [" .. (InCombatLockdown() and "combat" or "free") .. "] " .. (ok and msg or tostring(fmt)))
+end
 
 local function RunCore(fn)
     if S.stopped then return false end
@@ -699,7 +707,19 @@ local function RunOutOfCombat(key, fn)
         table.insert(S.pendingOrder, key)
     end
     S.pendingWork[key] = fn
+    DebugLog("queued '%s' until combat ends", tostring(key))
     return false
+end
+
+local function FlushPendingWork()
+    local order, work = S.pendingOrder, S.pendingWork
+    S.pendingOrder, S.pendingWork = {}, {}
+    if #order > 0 then
+        DebugLog("flushing %d queued job(s): %s", #order, table.concat(order, ", "))
+    end
+    for _, key in ipairs(order) do
+        RunOutOfCombat(key, work[key])
+    end
 end
 
 local function SafeTry(piece, fn)
@@ -1597,6 +1617,45 @@ FLYOUT_HIDE_SNIP = [[
     end
 ]]
 
+-- Full secure re-snap used while in combat lockdown. Native Blizzard relayouts
+-- (RefreshCompactLayout / Apply*ActionBarStyle) can run during combat; our
+-- insecure hooks can only queue fixes until PLAYER_REGEN_ENABLED, so this body
+-- runs from secure state drivers and wrapped native OnShow/OnAttributeChanged
+-- handlers to put the flat layout back immediately.
+local RESNAP_ANCHORS_BODY = [[
+    local sh = owner:GetFrameRef("secureHolder")
+    local n = owner:GetAttribute("anchorCount") or 0
+    if sh and n > 0 then
+        local awayIdx = owner:GetAttribute("anchorAwayIdx") or 0
+        local y = owner:GetAttribute("anchorY") or 16
+        local awayY = owner:GetAttribute("anchorAwayY") or y
+        for i = 1, n do
+            local a = owner:GetFrameRef("anchor" .. i)
+            if a then
+                a:SetScale(1)
+                a:ClearAllPoints()
+                a:SetPoint("CENTER", sh, "BOTTOM", 0, (i == awayIdx) and awayY or y)
+            end
+        end
+    end
+    local pu = owner:GetFrameRef("pageUnit")
+    local ps = owner:GetAttribute("pageScale")
+    if pu and ps then
+        pu:SetScale(ps)
+    end
+]]
+local RESNAP_SNIP = [[
+    if owner:GetAttribute("flat") then
+]] .. RESNAP_ANCHORS_BODY .. FLYOUT_SNAP_BODY .. [[
+    end
+]]
+local RESNAP_STATE_SNIP = "local owner = self\n" .. RESNAP_SNIP
+local RESNAP_DRIVERS = {
+    yrgcombat = "[combat] 1; 0",
+    yrgpage = "[vehicleui] v; [overridebar] o; [possessbar] p; [bonusbar:5] d; [bar:2] 2; [bar:3] 3; [bar:4] 4; [bar:5] 5; [bar:6] 6; [bonusbar:1] b1; [bonusbar:2] b2; [bonusbar:3] b3; [bonusbar:4] b4; 1",
+    yrgmod = "[mod:shift,mod:ctrl] sc; [mod:shift,mod:alt] sa; [mod:ctrl,mod:alt] ca; [mod:shift] s; [mod:ctrl] c; [mod:alt] a; n",
+}
+
 local POST_CLICK = [[
     if owner:GetAttribute("flat") then
         local pressed
@@ -1797,8 +1856,77 @@ local function AnchorButtons(bar)
     S.reanchorBarGuard = false
 end
 
+local function SetCombatLayoutAttributes(db)
+    local header = S.header
+    if not header or InCombatLockdown() then return end
+    local inline = (db.classButtonLayout or "INLINE") == "INLINE"
+    local hasClass = HasClassButton("Left") or HasClassButton("Right")
+    header:SetAttribute("anchorY", CFG.BUTTON_SIZE / 2)
+    header:SetAttribute("anchorAwayY", CFG.BUTTON_SIZE / 2 + CFG.CLASS_BUTTON_Y)
+    header:SetAttribute("anchorAwayIdx", ((not inline) and hasClass) and #S.anchors or 0)
+    if S.pageUnitRef then
+        header:SetAttribute("pageScale", GetScale(db))
+    end
+end
+
+-- Secure in-combat layout guard: state drivers + wrapped native handlers that
+-- re-run RESNAP_SNIP inside the restricted environment (no insecure SetPoint).
+InstallCombatResnap = function(header)
+    if InCombatLockdown() then return end
+    if S.secureHolder then
+        pcall(SecureHandlerSetFrameRef, header, "secureHolder", S.secureHolder)
+    end
+    local count = 0
+    for _, anchor in ipairs(S.anchors) do
+        if IsProtectedSafe(anchor) then
+            count = count + 1
+            pcall(SecureHandlerSetFrameRef, header, "anchor" .. count, anchor)
+        else
+            -- Keep indices aligned with S.anchors; skip the whole anchor pass if any is unprotected.
+            count = 0
+            break
+        end
+    end
+    header:SetAttribute("anchorCount", count)
+    if IsProtectedSafe(S.pageUnit) then
+        S.pageUnitRef = pcall(SecureHandlerSetFrameRef, header, "pageUnit", S.pageUnit)
+    end
+
+    local drivers = 0
+    if type(RegisterStateDriver) == "function" then
+        for state, cond in pairs(RESNAP_DRIVERS) do
+            header:SetAttribute("_onstate-" .. state, RESNAP_STATE_SNIP)
+            if pcall(RegisterStateDriver, header, state, cond) then
+                drivers = drivers + 1
+            end
+        end
+    end
+
+    local wrapped = 0
+    local function Wrap(frame, script, pre)
+        if type(frame) == "table" and not IsForbiddenSafe(frame) and IsProtectedSafe(frame)
+            and pcall(SecureHandlerWrapScript, frame, script, header, pre, RESNAP_SNIP) then
+            wrapped = wrapped + 1
+        end
+    end
+    Wrap(S.pageUnit, "OnShow", PRE_SHOW)
+    Wrap(S.pageUnit, "OnAttributeChanged", PRE_CLICK)
+    if count > 0 then
+        for _, anchor in ipairs(S.anchors) do
+            Wrap(anchor, "OnShow", PRE_SHOW)
+        end
+    end
+    for _, info in ipairs(S.flatBars) do
+        Wrap(info.bar, "OnShow", PRE_SHOW)
+        Wrap(info.bar, "OnAttributeChanged", PRE_CLICK)
+    end
+    S.combatResnapInfo = string.format("drivers=%d, wraps=%d, anchors=%d/%d, pageUnit=%s",
+        drivers, wrapped, count, #S.anchors, tostring(S.pageUnitRef and true or false))
+    DebugLog("combat resnap installed (%s)", S.combatResnapInfo)
+end
+
 local function BuildFlatRows(db)
-    local newHeader = CreateFrame("Frame", nil, UIParent, "SecureHandlerBaseTemplate")
+    local newHeader = CreateFrame("Frame", nil, UIParent, "SecureHandlerStateTemplate")
     local square = GamepadActionBarStyleUtil.squareStyleParams
     local round = GamepadActionBarStyleUtil.circleStyleParams
     local squareSize = type(square) == "table" and tonumber(square.collapsedSize) or CFG.BUTTON_SIZE
@@ -1908,6 +2036,7 @@ local function BuildFlatRows(db)
     end
 
     S.header = newHeader
+    SafeTry("combatResnap", function() InstallCombatResnap(newHeader) end)
 
     local resting
     for _, info in ipairs(S.flatBars) do
@@ -2015,6 +2144,7 @@ PlaceSections = function()
     end
 
     PlaceSlots(db)
+    SetCombatLayoutAttributes(db)
     PlacePointer()
     SafeTry("classButtons", function()
         ApplyClassButtonFrames(db)
@@ -3015,6 +3145,7 @@ local function InstallBlizzardHooks()
     S.hooksInstalled = true
 
     hooksecurefunc(S.pageUnit, "RefreshCompactLayout", function()
+        DebugLog("native RefreshCompactLayout (applied=%s)", tostring(S.applied))
         if S.applied then RunOutOfCombat("sections", function()
             if S.applied then PlaceSections(); FitStyle() end
         end) end
@@ -3029,6 +3160,7 @@ local function InstallBlizzardHooks()
         restyleKeys[bar] = "buttons_" .. info.key
     end
     local function OnBarRestyled(bar)
+        DebugLog("native bar restyle %s (applied=%s)", tostring(restyleKeys[bar]), tostring(S.applied))
         if S.applied and restyleJobs[bar] and not IsBlocked() then
             RunOutOfCombat(restyleKeys[bar], restyleJobs[bar])
         end
@@ -3230,6 +3362,12 @@ function CompactBar:OnInitialize(db)
     db.accent = nil
     db.scale = Snap(db.scale or 1, CFG.SCALE_RANGE)
 
+    YRG:RegisterSlashSubcommand("ccbdebug", function()
+        S.debugCombat = not S.debugCombat
+        print("|cff66ccffYRG CCB|r combat debug " .. (S.debugCombat and "ON" or "OFF")
+            .. " | secure resnap: " .. tostring(S.combatResnapInfo or "not installed yet"))
+    end)
+
     self.eventFrame = CreateFrame("Frame")
     for _, ev in ipairs({
         "ADDON_LOADED", "PLAYER_LOGIN", "VARIABLES_LOADED", "PLAYER_ENTERING_WORLD",
@@ -3248,8 +3386,25 @@ function CompactBar:OnInitialize(db)
                 CompactBar:Refresh()
             end
         elseif event == "PLAYER_REGEN_DISABLED" then
+            -- Lockdown has not started yet during this event: flush anything still
+            -- queued and re-assert the flat layout while insecure code may still
+            -- touch protected frames. In-combat relayouts are then handled by the
+            -- secure resnap (InstallCombatResnap).
+            DebugLog("PLAYER_REGEN_DISABLED (applied=%s, locked=%s)", tostring(S.applied), tostring(InCombatLockdown()))
             SetMoverActive(false)
+            if S.applied and not InCombatLockdown() then
+                FlushPendingWork()
+                RunOutOfCombat("combat_enter", function()
+                    if S.applied then
+                        PlaceSections()
+                        for _, info in ipairs(S.flatBars) do
+                            AnchorButtons(info.bar)
+                        end
+                    end
+                end)
+            end
         elseif event == "PLAYER_REGEN_ENABLED" then
+            DebugLog("PLAYER_REGEN_ENABLED (applied=%s, queued=%d)", tostring(S.applied), #S.pendingOrder)
             if S.handBackPending then
                 S.handBackPending = false
                 xpcall(HandBack, geterrorhandler())
@@ -3268,11 +3423,7 @@ function CompactBar:OnInitialize(db)
                 S.flyoutScanPending = false
                 ScanFlyoutCandidates()
             end
-            local order, work = S.pendingOrder, S.pendingWork
-            S.pendingOrder, S.pendingWork = {}, {}
-            for _, key in ipairs(order) do
-                RunOutOfCombat(key, work[key])
-            end
+            FlushPendingWork()
         elseif event == "INPUT_DEVICE_INTERFACE_TRANSITION" then
             C_Timer.After(0, function()
                 if S.enabled and not S.initialized then

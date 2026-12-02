@@ -95,6 +95,7 @@ Independent minimap placard that works seamlessly alongside **Minimap EXP Tracke
 | `/bagstrip` / `/betterbags` | Prints BetterBagsModule status |
 | `/yrgbagdebug` | Captures container/slot layout diagnostics to `YRGDB` |
 | `/yrgcast` | Prints target nameplate, combo point anchor, and cast bar diagnostics |
+| `/yrg ccbdebug` | Toggles CompactControllerBar combat diagnostics (combat events, native relayouts, queued jobs, secure resnap status) |
 | `/yrgobprep` (alias `/yrgrogueprep`) | Evaluates and prepares 1 OB Prep step (supports `status`, `macro`, `clear`, and `debug`) |
 | `/yrg petfeed` (alias `/yrgpetfeed`) | Evaluates and prepares Hunter Pet AutoFeeder (supports `status`, `macro`, `clear`, and `debug`) |
 
