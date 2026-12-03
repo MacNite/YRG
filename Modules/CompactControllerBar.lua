@@ -116,9 +116,12 @@ local CFG = {
         releaseFix = { "GamepadMainActionBarFrame.PressActionButton" },
         pressFlash = { "GamepadMainActionBarFrame.PressActionButton" },
     },
+    -- { cvar, global string, fallback name, GamepadMainActionBarFrame field }.
+    -- Forever's native bar ignores the CVars and reads the Edit Mode values that
+    -- EditModeGamepadMainActionBarSystemMixin writes into the frame fields, so both are checked.
     BLOCKERS = {
-        { "GamepadUseCompactActionBar", "GAMEPAD_TOGGLE_COMPACT_ACTION_BAR", "Compact Action Bar" },
-        { "GamepadShowActionBarScaling", "GAMEPAD_ACTION_BAR_SCALING_TOGGLE", "Action Bar Scaling" },
+        { "GamepadUseCompactActionBar", "GAMEPAD_TOGGLE_COMPACT_ACTION_BAR", "Compact Action Bar", "useCompactLayout" },
+        { "GamepadShowActionBarScaling", "GAMEPAD_ACTION_BAR_SCALING_TOGGLE", "Action Bar Scaling", "shouldExpand" },
     },
     MENU_FRAMES = { "SettingsPanel", "GameMenuFrame", "EditModeManagerFrame", "GamepadActionBarEditFrame" },
     MUTED_PAGE_ART = {
@@ -501,12 +504,29 @@ local function IsMenuOpen()
     return false
 end
 
+-- Returns "editmode", "cvar" or nil. Read-only: YRG never writes these values
+-- (an addon write to GamepadMainActionBarFrame.shouldExpand would taint
+-- SetActiveActionBar, whose RefreshActionBarVisibilities then shows/hides
+-- protected bars in combat).
+local function BlockerSource(setting)
+    local root = S.root or GamepadMainActionBarFrame
+    if setting[4] and type(root) == "table" and root[setting[4]] == true then
+        return "editmode"
+    end
+    if IsCVarOn(setting[1]) then
+        return "cvar"
+    end
+    return nil
+end
+
 local function GetBlockers()
     local names = {}
     for _, setting in ipairs(CFG.BLOCKERS) do
-        if IsCVarOn(setting[1]) then
+        local source = BlockerSource(setting)
+        if source then
             local text = _G[setting[2]]
-            names[#names + 1] = (type(text) == "string" and text ~= "") and text or setting[3]
+            text = (type(text) == "string" and text ~= "") and text or setting[3]
+            names[#names + 1] = text .. (source == "editmode" and " (Edit Mode > Gamepad Action Bar)" or " (Options > Gameplay > Gamepad)")
         end
     end
     return names
@@ -514,7 +534,7 @@ end
 
 local function IsBlocked()
     for _, setting in ipairs(CFG.BLOCKERS) do
-        if IsCVarOn(setting[1]) then
+        if BlockerSource(setting) then
             return true
         end
     end
@@ -674,6 +694,59 @@ local function DebugLog(fmt, ...)
     print("|cff66ccffYRG CCB|r [" .. (InCombatLockdown() and "combat" or "free") .. "] " .. (ok and msg or tostring(fmt)))
 end
 
+-- One-line state probe for /yrg ccbdebug. Read-only (GetPoint/GetAttribute on
+-- protected frames is allowed in combat). Prints only when the state changes
+-- (or when forced), so a fight produces a handful of lines, not one per press.
+local function ProbeState()
+    local root, pu = S.root, S.pageUnit
+    local active = pu and type(pu.GetActiveBar) == "function" and pu:GetActiveBar()
+    local activeKey = active and S.flatBarInfo and S.flatBarInfo[active] and S.flatBarInfo[active].key
+        or (active and "other") or "none"
+    local scaling = "?"
+    for _, setting in ipairs(CFG.BLOCKERS) do
+        if setting[4] == "shouldExpand" then
+            scaling = string.format("editmode=%s cvar=%s", tostring(root and root.shouldExpand),
+                tostring(IsCVarOn(setting[1])))
+        end
+    end
+    local anchor, scaledUp = "n/a", "n/a"
+    local info = S.flatBars and S.flatBars[1]
+    local btn = info and S.barButtons and S.barButtons[info.bar] and S.barButtons[info.bar][1]
+    if btn then
+        scaledUp = tostring(info.bar.actionBarScaledUp)
+        local ok, _, rel = pcall(btn.GetPoint, btn, 1)
+        if not ok then
+            anchor = "unreadable"
+        elseif rel == nil then
+            anchor = "none"
+        elseif rel == S.slots[btn] then
+            anchor = "YRG slot"
+        elseif rel == info.bar then
+            anchor = "NATIVE bar"
+        else
+            anchor = (type(rel.GetDebugName) == "function" and rel:GetDebugName()) or tostring(rel)
+        end
+    end
+    local h = S.header
+    return string.format("active=%s scaling[%s] %s.scaledUp=%s btn1=%s | secure runs: resnap=%s click=%s",
+        activeKey, scaling, info and info.key or "?", scaledUp, anchor,
+        tostring(h and h:GetAttribute("yrgResnapRuns") or 0), tostring(h and h:GetAttribute("yrgClickRuns") or 0)),
+        activeKey .. "|" .. scaledUp .. "|" .. anchor
+end
+
+local function Probe(reason, force)
+    if not S.debugCombat then return end
+    local ok, line, sig = pcall(ProbeState)
+    if not ok then
+        DebugLog("probe(%s) failed: %s", tostring(reason), tostring(line))
+        return
+    end
+    if force or sig ~= S.lastProbeSig then
+        S.lastProbeSig = sig
+        DebugLog("%s -> %s", tostring(reason), line)
+    end
+end
+
 local function RunCore(fn)
     if S.stopped then return false end
     local errMsg
@@ -705,9 +778,9 @@ local function RunOutOfCombat(key, fn)
     if S.stopped then return false end
     if not S.pendingWork[key] then
         table.insert(S.pendingOrder, key)
+        DebugLog("queued '%s' until combat ends", tostring(key))
     end
     S.pendingWork[key] = fn
-    DebugLog("queued '%s' until combat ends", tostring(key))
     return false
 end
 
@@ -1645,6 +1718,7 @@ local RESNAP_ANCHORS_BODY = [[
     end
 ]]
 local RESNAP_SNIP = [[
+    owner:SetAttribute("yrgResnapRuns", (owner:GetAttribute("yrgResnapRuns") or 0) + 1)
     if owner:GetAttribute("flat") then
 ]] .. RESNAP_ANCHORS_BODY .. FLYOUT_SNAP_BODY .. [[
     end
@@ -1657,6 +1731,7 @@ local RESNAP_DRIVERS = {
 }
 
 local POST_CLICK = [[
+    owner:SetAttribute("yrgClickRuns", (owner:GetAttribute("yrgClickRuns") or 0) + 1)
     if owner:GetAttribute("flat") then
         local pressed
         for i = 1, $COUNT do
@@ -1902,11 +1977,19 @@ InstallCombatResnap = function(header)
         end
     end
 
-    local wrapped = 0
+    -- SecureHandlerWrapScript only validates the header, but the dispatcher
+    -- (SecureHandler_Other_Execute -> GetFrameHandle(self, true)) silently skips
+    -- the snippet unless the wrapped frame is *explicitly* protected (second
+    -- IsProtected() return). PageUnit, its anchors and the bars are only
+    -- implicitly protected, so wrapping them registers fine and never runs.
+    local wrapped, skipped = 0, 0
     local function Wrap(frame, script, pre)
-        if type(frame) == "table" and not IsForbiddenSafe(frame) and IsProtectedSafe(frame)
-            and pcall(SecureHandlerWrapScript, frame, script, header, pre, RESNAP_SNIP) then
+        if type(frame) ~= "table" or IsForbiddenSafe(frame) then return end
+        local ok, _, explicit = pcall(frame.IsProtected, frame)
+        if ok and explicit and pcall(SecureHandlerWrapScript, frame, script, header, pre, RESNAP_SNIP) then
             wrapped = wrapped + 1
+        else
+            skipped = skipped + 1
         end
     end
     Wrap(S.pageUnit, "OnShow", PRE_SHOW)
@@ -1920,8 +2003,8 @@ InstallCombatResnap = function(header)
         Wrap(info.bar, "OnShow", PRE_SHOW)
         Wrap(info.bar, "OnAttributeChanged", PRE_CLICK)
     end
-    S.combatResnapInfo = string.format("drivers=%d, wraps=%d, anchors=%d/%d, pageUnit=%s",
-        drivers, wrapped, count, #S.anchors, tostring(S.pageUnitRef and true or false))
+    S.combatResnapInfo = string.format("drivers=%d, wraps=%d (skipped %d not explicitly protected), anchors=%d/%d, pageUnit=%s",
+        drivers, wrapped, skipped, count, #S.anchors, tostring(S.pageUnitRef and true or false))
     DebugLog("combat resnap installed (%s)", S.combatResnapInfo)
 end
 
@@ -3160,10 +3243,23 @@ local function InstallBlizzardHooks()
         restyleKeys[bar] = "buttons_" .. info.key
     end
     local function OnBarRestyled(bar)
-        DebugLog("native bar restyle %s (applied=%s)", tostring(restyleKeys[bar]), tostring(S.applied))
         if S.applied and restyleJobs[bar] and not IsBlocked() then
             RunOutOfCombat(restyleKeys[bar], restyleJobs[bar])
         end
+        Probe("native restyle " .. tostring(restyleKeys[bar]))
+    end
+    -- Native focus path (LT/RT, page change, ACTIONBAR_SLOT_CHANGED, binding-set
+    -- changes): SetActiveActionBar -> ShowHighlight -> Expand/CollapseActionButtons.
+    hooksecurefunc(S.pageUnit, "SetActiveActionBar", function()
+        Probe("focus SetActiveActionBar")
+    end)
+    -- Press/release path: Click -> OnClick (native ApplyPressedStyle, then POST_CLICK).
+    if type(S.root.PressActionButton) == "function" then
+        hooksecurefunc(S.root, "PressActionButton", function(_, index, _, down)
+            if S.debugCombat then
+                Probe(string.format("press %s %s", tostring(index), down and "down" or "up"))
+            end
+        end)
     end
     hooksecurefunc(GamepadActionBarStyleUtil, "ApplyCollapsedActionBarStyle", OnBarRestyled)
     hooksecurefunc(GamepadActionBarStyleUtil, "ApplyExpandedActionBarStyle", OnBarRestyled)
@@ -3269,6 +3365,15 @@ local function InstallBlizzardHooks()
         CVarCallbackRegistry:RegisterCallback("GamepadPossessBarOverride", OnOverrideMoved, owner)
         CVarCallbackRegistry:RegisterCallback("GamepadStanceBarOverride", OnOverrideMoved, owner)
     end
+    -- Edit Mode applies Compact / Action Bar Scaling through these setters
+    -- (out of combat only); re-evaluate the blockers after it does.
+    for _, setter in ipairs({ "SetShouldExpand", "SetUseCompactLayout" }) do
+        if type(S.root[setter]) == "function" then
+            hooksecurefunc(S.root, setter, function()
+                C_Timer.After(0, function() CompactBar:Refresh() end)
+            end)
+        end
+    end
     local overrideWatcher = CreateFrame("Frame")
     overrideWatcher:SetScript("OnEvent", OnOverrideMoved)
     for _, ev in ipairs({ "GAMEPAD_POSSESS_BAR_OVERRIDE_CHANGED", "GAMEPAD_STANCE_BAR_OVERRIDE_CHANGED" }) do
@@ -3324,7 +3429,7 @@ function CompactBar:GetStatusMessage()
     elseif not IsGamepadUIOn() then
         return "Standby: Visible only when Controller / Gamepad UI Mode is active."
     elseif IsBlocked() then
-        return "Paused: Turn off " .. table.concat(GetBlockers(), " & ") .. " in Options > Gameplay > Gamepad."
+        return "Paused: Turn off " .. table.concat(GetBlockers(), " & ") .. "."
     elseif S.applied then
         local arr = (db.arrangement == "XYAB") and "XYAB" or "XYBA"
         return string.format("Active (One Bar, %s, Pad %dpx, Scale %d%%).",
@@ -3364,8 +3469,11 @@ function CompactBar:OnInitialize(db)
 
     YRG:RegisterSlashSubcommand("ccbdebug", function()
         S.debugCombat = not S.debugCombat
+        S.lastProbeSig = nil
         print("|cff66ccffYRG CCB|r combat debug " .. (S.debugCombat and "ON" or "OFF")
+            .. " | applied=" .. tostring(S.applied) .. " blocked=" .. tostring(IsBlocked())
             .. " | secure resnap: " .. tostring(S.combatResnapInfo or "not installed yet"))
+        Probe("snapshot", true)
     end)
 
     self.eventFrame = CreateFrame("Frame")
@@ -3390,7 +3498,7 @@ function CompactBar:OnInitialize(db)
             -- queued and re-assert the flat layout while insecure code may still
             -- touch protected frames. In-combat relayouts are then handled by the
             -- secure resnap (InstallCombatResnap).
-            DebugLog("PLAYER_REGEN_DISABLED (applied=%s, locked=%s)", tostring(S.applied), tostring(InCombatLockdown()))
+            DebugLog("PLAYER_REGEN_DISABLED (applied=%s, blocked=%s)", tostring(S.applied), tostring(IsBlocked()))
             SetMoverActive(false)
             if S.applied and not InCombatLockdown() then
                 FlushPendingWork()
@@ -3403,8 +3511,13 @@ function CompactBar:OnInitialize(db)
                     end
                 end)
             end
+            if S.debugCombat then
+                Probe("combat start", true)
+                C_Timer.After(1, function() Probe("combat +1s (no input)", true) end)
+            end
         elseif event == "PLAYER_REGEN_ENABLED" then
             DebugLog("PLAYER_REGEN_ENABLED (applied=%s, queued=%d)", tostring(S.applied), #S.pendingOrder)
+            Probe("combat end, before flush", true)
             if S.handBackPending then
                 S.handBackPending = false
                 xpcall(HandBack, geterrorhandler())
